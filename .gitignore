@@ -1,0 +1,10 @@
+# Only code and docs are tracked. Disk images, install assets, keys, runtime state and the
+# git data itself (.git.nosync, kept out of iCloud Desktop sync) stay on this Mac.
+/*
+!/.gitignore
+!/README.md
+!/Start.command
+!/Stop.command
+!/scripts/
+.DS_Store
+__pycache__/
