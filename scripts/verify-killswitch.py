@@ -33,10 +33,7 @@ while held and time.time() < end:
         try: data = s.recv(1)
         except OSError: data = b''
         if not data: held.remove(s); s.close()"""%TUNNELS   # exits as soon as the entry cuts the connections
-PROBE="""import socket
-s = socket.create_connection(('1.1.1.1', 443), timeout=5); s.settimeout(5)
-try: print('upstream-data' if s.recv(64) else 'refused')
-except OSError: print('refused')"""
+PROBE="import errno, socket, ssl\ntry:\n    raw = socket.create_connection(('1.1.1.1', 443), timeout=5)\n    with ssl.create_default_context().wrap_socket(raw, server_hostname='one.one.one.one') as conn:\n        print('https-connected')\nexcept (ConnectionRefusedError, ConnectionResetError, BrokenPipeError, EOFError, ssl.SSLEOFError, ssl.SSLZeroReturnError):\n    print('refused')\nexcept (TimeoutError, socket.timeout):\n    print('timeout-inconclusive')\nexcept ssl.SSLError:\n    print('tls-error-inconclusive')\nexcept OSError as error:\n    print('refused' if error.errno in (errno.ECONNREFUSED, errno.ECONNRESET, errno.EACCES, errno.EPERM, errno.EPIPE) else 'error-inconclusive')"
 
 def run(command,**options):return subprocess.run(command,capture_output=True,text=True,**options)
 # Guest connections come from inside the desktop session's namespaces, as the user claude.
@@ -79,7 +76,11 @@ try:
             closed=[stamp for stamp,event in events(offset) if event=='CLOSED' and stamp>=started]
             cuts.append(round(closed[0]-started,3) if closed else None);seen.append(round(gone_at-started,3) if zero else None)
             if mode not in probes:
-                prober,script=as_claude(PROBE);probes[mode]=prober.communicate(script,timeout=30)[0].strip()
+                prober,script=as_claude(PROBE)
+                try:probes[mode]=prober.communicate(script,timeout=30)[0].strip()
+                except subprocess.TimeoutExpired:
+                    prober.kill();prober.communicate();raise RuntimeError('guest refusal probe timed out')
+                if prober.returncode:raise RuntimeError('guest refusal probe failed (SSH exit %d)'%prober.returncode)
             FAULT.unlink();holder.kill();holder.wait()
         results[mode]={'entryCutSeconds':cuts,'connectionsGoneSeconds':seen,
                        'maxCut':max(c for c in cuts if c is not None) if all(c is not None for c in cuts) else None,

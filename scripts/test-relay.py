@@ -16,7 +16,7 @@ from pathlib import Path
 spec=importlib.util.spec_from_file_location('network',Path(__file__).with_name('vm-network.py'))
 net=importlib.util.module_from_spec(spec);spec.loader.exec_module(net)
 folder=Path(tempfile.mkdtemp(prefix='cc-test-'))
-clash={'mode':'global','tun':True,'node':'node-a','delay':0.0}
+clash={'mode':'global','tun':True,'node':'node-a','match':'sel','delay':0.0}
 side={'chain':None,'connections':[],'connects':0,'leaked':0,'port':None}
 events=[];started=[]
 
@@ -35,6 +35,7 @@ def clash_answer(path):
     if path=='/configs':return 200,{'mode':clash['mode'],'tun':{'enable':clash['tun']}}
     if path=='/proxies':return 200,{'proxies':{'GLOBAL':{'type':'Selector','now':'sel'},'sel':{'type':'Selector','now':clash['node']},
                                                'node-a':{'type':'Vless'},'node-b':{'type':'Vless'},'DIRECT':{'type':'Direct'}}}
+    if path=='/rules':return 200,{'rules':[{'type':'DomainSuffix','payload':'cn','proxy':'DIRECT'}]+([{'type':'Match','payload':'','proxy':clash['match']}] if clash['match'] else [])}
     return 404,{}
 def egress_answer(path):
     leaf=(net.state['egress'] or {}).get('leaf','none')
@@ -75,7 +76,8 @@ class TLSStarted(Exception):pass
 class RecordingContext:
     def wrap_socket(self,sock,server_hostname):raise TLSStarted(server_hostname)
 def doh_tunnel():
-    c=net.VerifiedTunnel(net.state['egress'],timeout=5,context=ssl.create_default_context())
+    egress=net.state['egress']
+    c=net.VerifiedTunnel(egress['port'],lambda port:net.require_routed_connection(egress,port,net.DOH),timeout=5,context=ssl.create_default_context())
     c._context=RecordingContext();c.set_tunnel(net.DOH,443)
     try:c.connect();return 'connected without TLS'
     except TLSStarted as tls:return 'TLS started for '+str(tls)
@@ -115,13 +117,7 @@ async def main():
     await plain('a route other than the selected node never releases data','1.0.0.1:443',b'502',1)
     closed=not net.state['open'];side['chain']=None
     results.append((closed and await wait_open() and any(e[1]=='ROUTE-MISMATCH' for e in events),'route mismatch closes the VM, then the egress is rebuilt','closed=%s'%closed))
-    for name,trigger,restore,refuse in (
-        ('Clash switched to DIRECT mode',lambda:clash.update(mode='direct'),lambda:clash.update(mode='global'),True),
-        ('host TUN switched off',lambda:clash.update(tun=False),lambda:clash.update(tun=True),True),
-        ('Clash controller stops answering',lambda:clash.update(delay=2.0),lambda:clash.update(delay=0.0),True),
-        ('fault file: state unconfirmed',lambda:net.FAULT.write_text('unavailable'),lambda:net.FAULT.unlink(),True),
-        ('fault file: state check hangs (watchdog path)',lambda:net.FAULT.write_text('hang'),lambda:net.FAULT.unlink(),True),
-        ('selected line switched (disconnect first)',lambda:clash.update(node='node-b'),lambda:None,False)):
+    async def disconnect(name,trigger,restore,refuse,limit=1.0):
         status,echoed,reader,writer=await tunnel(port)
         t0=time.monotonic();trigger()
         try:eof=await asyncio.wait_for(reader.read(1),5)==b''
@@ -134,9 +130,31 @@ async def main():
             refused=again in (b'502',b'closed') and side['connects']==before
         restore()
         reopened=await wait_open(15)
-        ok=status==b'200' and eof and elapsed<1.0 and refused and reopened
+        ok=status==b'200' and eof and elapsed<limit and refused and reopened
         results.append((ok,'disconnect: '+name,'cut after %.3f s, new connection refused=%s, reopened=%s'%(elapsed,refused,reopened)))
+    for scenario in (
+        ('Clash switched to DIRECT mode',lambda:clash.update(mode='direct'),lambda:clash.update(mode='global'),True),
+        ('host TUN switched off',lambda:clash.update(tun=False),lambda:clash.update(tun=True),True),
+        ('Clash controller stops answering',lambda:clash.update(delay=2.0),lambda:clash.update(delay=0.0),True),
+        ('fault file: state unconfirmed',lambda:net.FAULT.write_text('unavailable'),lambda:net.FAULT.unlink(),True),
+        ('fault file: state check hangs (watchdog path)',lambda:net.FAULT.write_text('hang'),lambda:net.FAULT.unlink(),True),
+        ('selected line switched (disconnect first)',lambda:clash.update(node='node-b'),lambda:None,False)):
+        await disconnect(*scenario)
     results.append((started[-1]=='node-b' and net.state['fingerprint'][-1]=='node-b','egress follows the newly selected line','egress now on %s'%started[-1]))
+    # Rule mode: the host's own rules may split its traffic; the VM follows the group the MATCH rule points to.
+    for scenario in (
+        ('host switched to Rule mode (followed line changes)',lambda:clash.update(mode='rule'),lambda:None,False),
+        ('Rule mode: MATCH group set to DIRECT',lambda:clash.update(node='DIRECT'),lambda:clash.update(node='node-b'),True),
+        ('Rule mode: Clash switched to DIRECT mode',lambda:clash.update(mode='direct'),lambda:clash.update(mode='rule'),True),
+        ('Rule mode: host TUN switched off',lambda:clash.update(tun=False),lambda:clash.update(tun=True),True),
+        ('Rule mode: MATCH rule removed (rule list re-read)',lambda:clash.update(match=None),lambda:clash.update(match='sel'),True,net.RULES_EVERY+1.0),
+        ('Rule mode: selected line switched',lambda:clash.update(node='node-a'),lambda:None,False)):
+        await disconnect(*scenario)
+    results.append((net.state['fingerprint']==('rule','sel','node-a') and started[-1]=='node-a','Rule mode follows the node the MATCH group selects',
+                    'following %s'%'/'.join(net.state['fingerprint'] or ())))
+    await disconnect('Rule MATCH changed to GLOBAL',lambda:clash.update(match='GLOBAL'),lambda:None,False,net.RULES_EVERY+1.0)
+    await disconnect('Rule to Global with identical selected chain',lambda:clash.update(mode='global'),lambda:None,False)
+    await disconnect('Global to Rule with identical selected chain',lambda:clash.update(mode='rule'),lambda:None,False)
     await plain('private target refused before dialing','10.0.0.1:443',b'502',0)
     await plain('non-443 refused before dialing','1.0.0.1:80',b'502',0)
     net._bucket[:]=[0.0,time.monotonic()]

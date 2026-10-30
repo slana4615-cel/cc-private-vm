@@ -22,7 +22,7 @@ except BlockingIOError:
 def stop(number,frame):raise SystemExit(128+number)
 for number in (signal.SIGTERM,signal.SIGHUP):signal.signal(number,stop)
 check=subprocess.run([sys.executable,str(root/'scripts/vm-network.py'),'--check'])
-if check.returncode:raise SystemExit('Keep the existing Global proxy available before starting the VM')
+if check.returncode:raise SystemExit('Keep the existing Clash in global or rule mode, with a proxy node selected, before starting the VM')
 log=(root/'state/network.log').open('a')
 proxy=None
 try:

@@ -34,6 +34,7 @@ STALE_AFTER=.6      # no successful confirmation for this long means the state i
 WATCH_EVERY=.05
 STABLE_CHECKS=2     # a new selection must be confirmed this many times in a row before the VM reopens
 REQUEST_TIMEOUT=.5
+RULES_EVERY=2       # the rule list changes only when Clash reloads its configuration; it is re-read at most this often
 VERIFY_SECONDS=3
 RETRY_AFTER=5
 _dns_cache={}
@@ -61,18 +62,17 @@ def public_address(value):
     except ValueError:
         return False
 
-def selection_chain(proxies):
-    """Names from GLOBAL down to the selected node, or None if the selection loops."""
-    names=['GLOBAL'];seen={'GLOBAL'}
+def selection_chain(proxies,top='GLOBAL'):
+    """Names from the followed group (or node) down to the selected node, or None if the selection loops."""
+    names=[top];seen={top}
     while proxies.get(names[-1],{}).get('now'):
         name=proxies[names[-1]]['now']
         if name in seen:return None
         names.append(name);seen.add(name)
     return names
 
-def approved_selection(mode,proxies):
-    chain=selection_chain(proxies)
-    return mode=='global' and bool(chain) and len(chain)>1 and str(proxies.get(chain[-1],{}).get('type','')).lower() in PROXY_TYPES
+def approved_selection(chain,proxies):
+    return bool(chain) and str(proxies.get(chain[-1],{}).get('type','')).lower() in PROXY_TYPES
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self,socket_path,timeout):
@@ -101,8 +101,19 @@ def system_proxy_on():
         _system_proxy[:]=[time.monotonic(),bool(re.search(r'(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable) : 1',out))]
     return _system_proxy[1]
 
+_match=[float('-inf'),None]
+def match_target():
+    """Where the first MATCH rule, the existing Clash's catch-all in rule mode, sends traffic (a group or a node).
+    The rule list is re-read at most every RULES_EVERY seconds."""
+    if time.monotonic()-_match[0]>=RULES_EVERY:
+        rules=unix_get(CLASH_SOCKET,'/rules').get('rules') or []
+        _match[:]=[time.monotonic(),next((r.get('proxy') for r in rules if str(r.get('type','')).lower()=='match'),None)]
+    return _match[1]
+
 def host_state():
-    """(GLOBAL ... node) and the node type while the host proxy is on; raises Closed otherwise.
+    """(followed group ... node) and the node type while the host proxy is on; raises Closed otherwise.
+    The fingerprint starts with the host mode. Global follows GLOBAL. Rule follows the first MATCH rule, so host rules may split
+    its traffic (some of it DIRECT) while the VM stays on that one node.
     state/fault-inject (host-only, written by the verification scripts) can only make this stricter."""
     try:fault=FAULT.read_text().strip()
     except OSError:fault=''
@@ -110,13 +121,19 @@ def host_state():
     if fault in ('unavailable','hang'):raise Closed('test fault: host proxy state unconfirmed')
     if fault=='off':raise Closed('test fault: host proxy off')
     config=unix_get(CLASH_SOCKET,'/configs');proxies=unix_get(CLASH_SOCKET,'/proxies').get('proxies',{})
-    if config.get('mode')!='global':raise Closed('Clash mode is %s'%config.get('mode'))
-    if not approved_selection('global',proxies):raise Closed('GLOBAL does not select a proxy node')
+    mode=config.get('mode')
+    if mode=='global':top='GLOBAL'
+    elif mode=='rule':
+        top=match_target()
+        if not top:raise Closed('rule mode has no MATCH rule')
+    else:raise Closed('Clash mode is %s'%mode)
+    chain=selection_chain(proxies,top)
+    if not approved_selection(chain,proxies):raise Closed('GLOBAL does not select a proxy node' if mode=='global' else 'the MATCH rule does not lead to a proxy node')
     if not ((config.get('tun') or {}).get('enable') is True or system_proxy_on()):raise Closed('host proxy is switched off')
-    chain=selection_chain(proxies)
     leaf_type=str(proxies[chain[-1]].get('type'))
     if fault=='switch':chain=chain+['test-switch']
-    return tuple(chain),leaf_type
+    # Include the mode even when Rule MATCH points at GLOBAL: every mode change cuts old streams first.
+    return (mode,*chain),leaf_type
 
 def current_profile():
     """The profile file Clash Verge currently uses. profiles.yaml is read unbuffered, byte by byte, only up to its
@@ -137,9 +154,10 @@ def current_profile():
     except OSError:pass
     raise Closed('current Clash profile not found')
 
-def exit_address(port):
-    """Public exit address seen through a local HTTP proxy port (only compared, never logged)."""
-    c=http.client.HTTPSConnection('127.0.0.1',port,timeout=10,context=ssl.create_default_context())
+def exit_address(port,verify):
+    """Public exit address seen through a local HTTP proxy port (only compared, never logged). It counts only once
+    verify(local port) has accepted the route that proxy chose for this check."""
+    c=VerifiedTunnel(port,verify,timeout=10,context=ssl.create_default_context())
     c.set_tunnel(EXIT_CHECK,443)
     try:
         c.request('GET','/cdn-cgi/trace');response=c.getresponse()
@@ -218,11 +236,17 @@ async def start_egress(fingerprint,leaf_type):
                 query=urllib.parse.urlencode({'url':'https://www.gstatic.com/generate_204','timeout':5000})
                 delay=await asyncio.to_thread(unix_get,str(control),'/proxies/%s/delay?%s'%(GROUP,query),7)
                 if delay.get('delay'):
-                    # The egress must leave from the same address as the existing Clash's current selection.
+                    # The egress must leave from the same address as the existing Clash's followed selection. Each side
+                    # counts only on its verified route: the egress's node, and the existing Clash's followed selection.
                     clash_port=(await asyncio.to_thread(unix_get,CLASH_SOCKET,'/configs')).get('mixed-port')
-                    ours,theirs=await asyncio.gather(asyncio.to_thread(exit_address,egress['port']),asyncio.to_thread(exit_address,clash_port))
-                    if ours!=theirs:
-                        log('EGRESS-FAILED',line=line_id(fingerprint),reason='exit address differs from the existing Clash');break
+                    try:ours,theirs=await asyncio.gather(
+                            asyncio.to_thread(exit_address,egress['port'],lambda port:require_routed_connection(egress,port,EXIT_CHECK)),
+                            asyncio.to_thread(exit_address,clash_port,lambda port:require_host_route(fingerprint,port)))
+                    except Closed as error:reason=str(error)
+                    else:reason=None if ours==theirs else 'exit address differs from the existing Clash'
+                    if reason:
+                        log('EGRESS-FAILED',line=line_id(fingerprint),reason=reason)
+                        await stop_egress();return False
                     log('EGRESS-READY',line=line_id(fingerprint),interface=interface,delay_ms=delay['delay'],exit_matches_existing_clash=True);return True
         except Closed:pass
         await asyncio.sleep(.3)
@@ -283,13 +307,26 @@ def require_routed_connection(egress,port,ip):
         time.sleep(.1)
     raise Closed('connection route could not be verified')
 
+def require_host_route(chain,port):
+    """The existing Clash must show exactly one connection for this exit check, dialed through the followed selection.
+    In rule mode its own rules choose that route; a check they send elsewhere proves nothing and fails."""
+    deadline=time.monotonic()+VERIFY_SECONDS
+    while time.monotonic()<deadline:
+        found=own_connections(unix_get(CLASH_SOCKET,'/connections').get('connections') or [],port,EXIT_CHECK)
+        if len(found)>1:raise Closed('exit check route is ambiguous')
+        if found:
+            if (found[0].get('chains') or [])==list(reversed(chain[1:])):return
+            raise Closed('the existing Clash did not route the exit check through the followed node')
+        time.sleep(.1)
+    raise Closed('exit check route could not be verified')
+
 class VerifiedTunnel(http.client.HTTPSConnection):
-    """Starts TLS, and so sends the DNS query, only after the egress shows the tunnel uses the selected node."""
-    def __init__(self,egress,**options):
-        super().__init__('127.0.0.1',egress['port'],**options);self.egress=egress
+    """Starts TLS, and so sends any request, only after verify(local port) accepts the route the proxy chose."""
+    def __init__(self,port,verify,**options):
+        super().__init__('127.0.0.1',port,**options);self.verify=verify
     def connect(self):
         http.client.HTTPConnection.connect(self)
-        require_routed_connection(self.egress,self.sock.getsockname()[1],self._tunnel_host)
+        self.verify(self.sock.getsockname()[1])
         self.sock=self._context.wrap_socket(self.sock,server_hostname=self._tunnel_host)
 
 def public_destination(host):
@@ -304,7 +341,7 @@ def public_destination(host):
     if cached and cached[0]>time.monotonic():return cached[1]
     egress=state['egress']
     if not state['open'] or not egress:raise Closed('VM network closed')
-    c=VerifiedTunnel(egress,timeout=12,context=ssl.create_default_context())
+    c=VerifiedTunnel(egress['port'],lambda port:require_routed_connection(egress,port,DOH),timeout=12,context=ssl.create_default_context())
     c.set_tunnel(DOH,443)
     try:
         c.request('GET','/dns-query?'+urllib.parse.urlencode({'name':host,'type':'A'}),headers={'Accept':'application/dns-json'})
@@ -443,7 +480,7 @@ if __name__=='__main__':
         if not CORE.exists():raise SystemExit('Clash Verge core not found: %s'%CORE)
         try:current_profile()
         except Closed as error:raise SystemExit('Host proxy not usable: %s'%error)
-        print('Existing Clash Global proxy selected; no settings changed')
+        print('Existing Clash (%s mode) selects a proxy node for the VM; no settings changed'%unix_get(CLASH_SOCKET,'/configs').get('mode'))
     elif '--parent' in sys.argv and os.getppid()==int(sys.argv[sys.argv.index('--parent')+1]):
         try:asyncio.run(serve(os.getppid()))
         except KeyboardInterrupt:pass

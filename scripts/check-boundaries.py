@@ -15,31 +15,58 @@ Closed=module.Closed
 for address in ['127.0.0.1','10.0.0.1','192.168.5.1','192.168.160.1','169.254.169.254','100.64.0.1','198.18.0.1','224.0.0.1','::1','2606:4700::1111']:
     assert not module.public_address(address),address
 assert module.public_address('1.1.1.1')
-assert not module.approved_selection('rule',{})
-assert not module.approved_selection('global',{'GLOBAL':{'now':'DIRECT'},'DIRECT':{'type':'Direct'}})
-assert not module.approved_selection('global',{'GLOBAL':{'now':'GLOBAL'}})
-assert not module.approved_selection('global',{'GLOBAL':{'now':'pool'},'pool':{'type':'LoadBalance','all':['DIRECT','line']}})
-assert not module.approved_selection('global',{'GLOBAL':{'now':'sel'},'sel':{'type':'Selector','now':'COMPATIBLE'},'COMPATIBLE':{'type':'Compatible'}})
-assert module.approved_selection('global',{'GLOBAL':{'now':'line'},'line':{'type':'Vless'}})
+def approved(proxies,top='GLOBAL'):return module.approved_selection(module.selection_chain(proxies,top),proxies)
+assert not approved({})
+assert not approved({'GLOBAL':{'now':'DIRECT'},'DIRECT':{'type':'Direct'}})
+assert not approved({'GLOBAL':{'now':'GLOBAL'}})
+assert not approved({'GLOBAL':{'now':'pool'},'pool':{'type':'LoadBalance','all':['DIRECT','line']}})
+assert not approved({'GLOBAL':{'now':'sel'},'sel':{'type':'Selector','now':'COMPATIBLE'},'COMPATIBLE':{'type':'Compatible'}})
+assert approved({'GLOBAL':{'now':'line'},'line':{'type':'Vless'}})
+assert approved({'line':{'type':'Vless'}},'line') and not approved({'REJECT':{'type':'Reject'}},'REJECT')
 # Read-only toward Clash and the egress: every request must be a GET.
 assert set(re.findall(r"\.request\('([A-Z]+)'",path.read_text()))=={'GET'}
 
-# Host proxy state: only Global + a proxy node + TUN or system proxy counts as on; fault injection only tightens.
+# Host proxy state: Global follows GLOBAL, Rule follows the first MATCH rule; only a proxy node with TUN or the
+# system proxy on counts as on. Fault injection only tightens.
 fault=Path(tempfile.mkdtemp(prefix='cc-test-'))/'fault-inject';module.FAULT=fault
 original=(module.unix_get,module.system_proxy_on)
-def clash(mode='global',node='node-a',node_type='Vless',tun=True,system=False):
-    proxies={'GLOBAL':{'type':'Selector','now':'sel'},'sel':{'type':'Selector','now':node},node:{'type':node_type},'DIRECT':{'type':'Direct'}}
-    module.unix_get=lambda socket_path,resource,timeout=None:{'mode':mode,'tun':{'enable':tun}} if resource=='/configs' else {'proxies':proxies}
-    module.system_proxy_on=lambda:system
+requests=[]
+def clash(mode='global',node='node-a',node_type='Vless',tun=True,system=False,rules=(('Match','sel'),)):
+    proxies={'GLOBAL':{'type':'Selector','now':'sel'},'sel':{'type':'Selector','now':node},node:{'type':node_type},'DIRECT':{'type':'Direct'},'node-b':{'type':'Trojan'}}
+    def get(socket_path,resource,timeout=None):
+        requests.append(resource)
+        if resource=='/configs':return {'mode':mode,'tun':{'enable':tun}}
+        if resource=='/rules':return {'rules':[{'type':kind,'payload':'','proxy':target} for kind,target in rules]}
+        return {'proxies':proxies}
+    module.unix_get=get;module.system_proxy_on=lambda:system;module._match[:]=[float('-inf'),None]
 def outcome():
     try:return module.host_state()
     except Closed as error:return str(error)
-clash();assert outcome()==(('GLOBAL','sel','node-a'),'Vless')
-clash(mode='rule');assert outcome()=='Clash mode is rule'
+clash();assert outcome()==(('global','GLOBAL','sel','node-a'),'Vless')
+clash(mode='rule');assert outcome()==(('rule','sel','node-a'),'Vless')
+clash(mode='rule',rules=(('DomainSuffix','DIRECT'),('Match','sel'),('Match','DIRECT')));assert outcome()==(('rule','sel','node-a'),'Vless')
+clash(mode='rule',rules=(('Match','node-b'),));assert outcome()==(('rule','node-b'),'Trojan')
+clash();global_selection=outcome()[0]
+clash(mode='rule',rules=(('Match','GLOBAL'),));assert outcome()[0]==('rule','GLOBAL','sel','node-a') and outcome()[0]!=global_selection
+clash(mode='rule',rules=(('Match','DIRECT'),));assert outcome()=='the MATCH rule does not lead to a proxy node'
+clash(mode='rule',node='DIRECT',node_type='Direct');assert outcome()=='the MATCH rule does not lead to a proxy node'
+clash(mode='rule',rules=(('DomainSuffix','sel'),));assert outcome()=='rule mode has no MATCH rule'
+clash(mode='direct');assert outcome()=='Clash mode is direct'
+clash(mode=None);assert outcome()=='Clash mode is None'
 clash(node='DIRECT',node_type='Direct');assert outcome()=='GLOBAL does not select a proxy node'
 clash(node='COMPATIBLE',node_type='Compatible');assert outcome()=='GLOBAL does not select a proxy node'
 clash(tun=False);assert outcome()=='host proxy is switched off'
+clash(mode='rule',tun=False);assert outcome()=='host proxy is switched off'
 clash(tun=False,system=True);assert outcome()[0][-1]=='node-a'
+# Mode and selection are read on every check; the rule list at most every RULES_EVERY seconds.
+clash(mode='rule');requests.clear()
+for _ in range(3):assert outcome()[0]==('rule','sel','node-a')
+assert requests.count('/rules')==1 and requests.count('/configs')==3 and requests.count('/proxies')==3
+clash(mode='rule');working=module.unix_get
+def rules_unreachable(socket_path,resource,timeout=None):
+    if resource=='/rules':raise Closed('controller unavailable (TimeoutError)')
+    return working(socket_path,resource,timeout)
+module.unix_get=rules_unreachable;assert outcome()=='controller unavailable (TimeoutError)'
 clash()
 for mode,expected in (('off','test fault: host proxy off'),('unavailable','test fault: host proxy state unconfirmed')):
     fault.write_text(mode);assert outcome()==expected
@@ -108,6 +135,19 @@ assert verdict([decoy,mine])=='routed'
 assert verdict([dict(mine,chains=['COMPATIBLE','VM-LINE'])])=='connection did not use the selected node'
 assert verdict([mine,mine])=='connection route is ambiguous'
 assert verdict([decoy])=='connection route could not be verified'
+# The exit check through the existing Clash counts only if that Clash dialed it through the followed selection
+# (in Rule mode its own rules choose that route).
+probe={'metadata':{'network':'tcp','sourceIP':'127.0.0.1','sourcePort':'50002','destinationIP':'1.1.1.1','destinationPort':'443'},'chains':['node-a','sel']}
+def host_verdict(connections,chain=('rule','sel','node-a')):
+    module.unix_get=lambda socket_path,resource,timeout=None:{'connections':connections}
+    try:module.require_host_route(chain,50002);return 'routed'
+    except Closed as error:return str(error)
+assert host_verdict([decoy,probe])=='routed'
+assert host_verdict([dict(probe,chains=['node-a','GLOBAL'])],('global','GLOBAL','node-a'))=='routed'
+assert host_verdict([dict(probe,chains=['DIRECT'])])=='the existing Clash did not route the exit check through the followed node'
+assert host_verdict([dict(probe,chains=['node-b','AI'])])=='the existing Clash did not route the exit check through the followed node'
+assert host_verdict([probe,probe])=='exit check route is ambiguous'
+assert host_verdict([dict(probe,metadata=dict(probe['metadata'],destinationIP='1.0.0.1'))])=='exit check route could not be verified'
 module.unix_get=original[0]
 
 # New guest connections are rate limited.

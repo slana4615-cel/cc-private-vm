@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runtime boundary verification. Needs the VM running; starts or stops nothing and changes no settings.
 It logs in to the guest over SSH and opens a temporary test listener on the bridge address.
-Never contacts the existing Clash and never prints or stores MAC addresses.
+Reads existing Clash state with GET and sends route-verified exit probes; never writes Clash settings or prints/stores MAC addresses.
 Writes state/verification-<time>.json (0600) and exits 1 if any expectation fails."""
 import hashlib
 import importlib.util
@@ -222,12 +222,20 @@ if online:
     settings=json.loads((network.EGRESS/'config.yaml').read_text())
     config,proxies,provider=network.egress_view(str(network.EGRESS/'control.sock'))
     group=proxies.get(network.GROUP,{})
-    egress={'rulesOnlyMatchToGroup':settings['rules']==['MATCH,'+network.GROUP],'noDirectInSettings':'DIRECT' not in json.dumps(settings),
+    host=network.unix_get(network.CLASH_SOCKET,'/configs')
+    # Exit addresses are only compared, never printed or stored; each counts only on its verified route.
+    try:
+        chain=network.host_state()[0]
+        ours=network.exit_address(settings['mixed-port'],lambda port:network.require_routed_connection(
+            {'socket':str(network.EGRESS/'control.sock'),'leaf':group.get('now')},port,network.EXIT_CHECK))
+        exits=ours==network.exit_address(host.get('mixed-port'),lambda port:network.require_host_route(chain,port))
+    except network.Closed as error:chain,exits=None,False;failures.append('exit comparison not verified: %s'%error)
+    egress={'hostMode':host.get('mode'),'followsHostSelection':bool(chain) and group.get('now')==chain[-1],
+            'rulesOnlyMatchToGroup':settings['rules']==['MATCH,'+network.GROUP],'noDirectInSettings':'DIRECT' not in json.dumps(settings),
             'groupHoldsOneNode':len(group.get('all') or [])==1 and group.get('all')==[group.get('now')],'providerLoadedOneNode':len(provider.get('proxies') or [])==1,
             'noCompatible':'COMPATIBLE' not in (group.get('all') or []),'boundInterface':settings['interface-name'],'listensOnLoopbackOnly':settings['bind-address']=='127.0.0.1',
             'sourceIsCurrentProfile':settings['proxy-providers']['current']['path']==str(network.current_profile()),
-            # Exit addresses are only compared, never printed or stored.
-            'exitMatchesExistingClash':network.exit_address(settings['mixed-port'])==network.exit_address(network.unix_get(network.CLASH_SOCKET,'/configs').get('mixed-port'))}
+            'exitMatchesExistingClash':exits}
     failures+=['egress check failed: %s'%k for k,v in egress.items() if v is False]
     events=[l.split()[2] for l in (root/'state/network.log').read_text().splitlines()[-200:] if ' epoch=' in l]
     if not events or events[-1]!='OPEN':failures.append('entry is not in the OPEN state (last event %s)'%(events[-1] if events else None))
