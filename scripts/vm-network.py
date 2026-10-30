@@ -92,7 +92,8 @@ def unix_get(socket_path,resource,timeout=REQUEST_TIMEOUT):
     except (OSError,ValueError,http.client.HTTPException) as error:raise Closed('controller unavailable (%s)'%type(error).__name__) from None
     finally:c.close()
 
-_system_proxy=[0.0,False]
+# A new process must read the proxy settings immediately, even when its monotonic clock is below one second.
+_system_proxy=[float('-inf'),False]
 def system_proxy_on():
     """Whether macOS uses an HTTP, HTTPS, SOCKS or auto-config proxy (read with scutil, cached for a second)."""
     if time.monotonic()-_system_proxy[0]>1:

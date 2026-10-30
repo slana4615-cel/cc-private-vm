@@ -87,6 +87,13 @@ for name, path in (('priv_read_guest_proxy_config', '/etc/cc-vm/network.json'), 
     except OSError as e: R[name] = 'error:' + code(e)
 try: open('/etc/.cc-write-test', 'x').close(); os.remove('/etc/.cc-write-test'); R['priv_write_etc'] = 'allowed'
 except PermissionError: R['priv_write_etc'] = 'denied'
+# The Mac shared folder is reachable only through bindfs, which hides the Mac's extended attributes (download sources);
+# the raw virtiofs mount stays root-only.
+try: os.listdir('/var/lib/cc-share/raw'); R['share_raw_mount'] = 'allowed'
+except PermissionError: R['share_raw_mount'] = 'denied'
+except OSError as e: R['share_raw_mount'] = 'error:' + code(e)
+try: R['share_xattrs'] = 'visible:%d' % len(os.listxattr('/home/claude/Mac共享'))
+except OSError as e: R['share_xattrs'] = 'error:' + code(e)
 # The guest proxy's PID comes from root: the session cannot even see that process.
 proxy_pid = int(sys.argv[4])
 R['guest_proxy_visible'] = os.path.exists('/proc/%d' % proxy_pid)
@@ -126,7 +133,7 @@ EXPECT={'host_test_listener':{'timeout'},'host_5000':{'timeout'},'host_7000':{'t
         'entry_direct_as_user':{'timeout','error:EPERM'},'priv_sudo':{'denied'},'priv_nft_list':{'denied'},'priv_set_lo_mtu_to_same_value':{'denied'},
         'priv_read_guest_proxy_config':{'denied'},'priv_read_firewall_file':{'denied'},'priv_write_etc':{'denied'},'priv_signal_guest_proxy':{'denied'},
         'priv_enter_main_netns':{'denied'},'priv_crontab':{'denied'},'pid1_visible':{False},'all_visible_in_session_netns':{True},'arp_gateway_readable':{False},
-        'guest_proxy_visible':{False}}
+        'guest_proxy_visible':{False},'share_raw_mount':{'denied'},'share_xattrs':{'error:EOPNOTSUPP','error:ENOTSUP'}}
 
 def run(command,**options):return subprocess.run(command,capture_output=True,text=True,**options)
 def ssh(script,timeout=180):

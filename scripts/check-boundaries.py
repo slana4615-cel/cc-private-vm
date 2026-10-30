@@ -26,6 +26,24 @@ assert approved({'line':{'type':'Vless'}},'line') and not approved({'REJECT':{'t
 # Read-only toward Clash and the egress: every request must be a GET.
 assert set(re.findall(r"\.request\('([A-Z]+)'",path.read_text()))=={'GET'}
 
+# System-proxy-only startup must work on the very first check, before one second of process uptime.
+real_run,real_clock=module.subprocess.run,module.time.monotonic
+clock=[.01];proxy_reads=[];proxy_enabled=[True]
+class ProxyResult:
+    @property
+    def stdout(self):return '  HTTPEnable : %d\n'%int(proxy_enabled[0])
+def proxy_settings(*args,**kwargs):proxy_reads.append(True);return ProxyResult()
+try:
+    module.subprocess.run=proxy_settings;module.time.monotonic=lambda:clock[0]
+    assert module.system_proxy_on() is True and len(proxy_reads)==1
+    clock[0]=.2;proxy_enabled[0]=False
+    assert module.system_proxy_on() is True and len(proxy_reads)==1
+    clock[0]=1.02
+    assert module.system_proxy_on() is False and len(proxy_reads)==2
+finally:
+    module.subprocess.run=real_run;module.time.monotonic=real_clock
+    module._system_proxy[:]=[float('-inf'),False]
+
 # Host proxy state: Global follows GLOBAL, Rule follows the first MATCH rule; only a proxy node with TUN or the
 # system proxy on counts as on. Fault injection only tightens.
 fault=Path(tempfile.mkdtemp(prefix='cc-test-'))/'fault-inject';module.FAULT=fault
